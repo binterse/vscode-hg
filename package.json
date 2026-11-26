@@ -1,7 +1,7 @@
 {
     "name": "hg",
-    "publisher": "mrcrowl",
-    "displayName": "Hg",
+    "publisher": "binterse",
+    "displayName": "Hg (Dev)",
     "description": "Integrated Mercurial source control",
     "galleryBanner": {
         "color": "#999999",
@@ -11,7 +11,7 @@
     "license": "MIT",
     "repository": {
         "type": "git",
-        "url": "https://github.com/mrcrowl/vscode-hg.git"
+        "url": "https://github.com/binterse/vscode-hg.git"
     },
     "bugs": {
         "url": "https://github.com/mrcrowl/vscode-hg/issues"
