@@ -446,8 +446,16 @@ suite("staging (real repository)", function () {
         // someone commits externally
         writeFile("external.txt", "made externally\n");
         host.hg(["add", "external.txt"]);
-        const r = host.hg(["commit", "-m", "external work"]);
+        const r = host.hg(["commit", "-m", "external work", "--", "external.txt"]);
         assert.strictEqual(r.status, 0, r.stderr.toString());
+
+        // a status refresh runs (repository.applyStagingOverlay path):
+        // the populated index must NOT silently re-base onto the new parent
+        await index.setParentRev(await host.parentHex());
+        assert.ok(
+            await index.needsAttention(),
+            "populated index on a changed parent must be flagged"
+        );
 
         let refused = false;
         try {
@@ -457,9 +465,91 @@ suite("staging (real repository)", function () {
         }
         assert.ok(refused, "stale basis must be refused, never guessed");
 
-        // clean up the stale entry so later tests start fresh
-        await index.unstageAll();
+        // unstaging through the stale index must also be refused
+        let unstageRefused = false;
+        try {
+            await index.unstageLineChanges(
+                "beta.txt",
+                parent,
+                index.store.readBlob(index.entry("beta.txt")!.blob!)!,
+                []
+            );
+        } catch (err) {
+            unstageRefused = /older revision/.test((err as Error).message);
+        }
+        assert.ok(
+            unstageRefused,
+            "unstaging on a stale basis must be refused, never composed"
+        );
+
+        // clean up: unstage via the whole-file path
+        await index.unstageFiles(["beta.txt"]);
         assert.strictEqual(index.size, 0);
+        // after full unstage the basis is fresh again
+        await index.setParentRev(await host.parentHex());
+        assert.strictEqual(
+            await index.needsAttention(),
+            false,
+            "empty index must not stay flagged"
+        );
+    });
+
+    test("journal + unrelated external commit: entries kept and flagged, never guessed", async function () {
+        // beta.txt still carries an unstaged modification from the previous
+        // test; its committed (parent) content is "HOOKTEST...".
+        const parent = B("HOOKTEST\nbeta two\nbeta three FIRST PERSIST\n");
+        const modified = B("AMBIGUOUS\nbeta two\nbeta three FIRST PERSIST\n");
+        writeFile("beta.txt", modified.toString());
+        await index.stageLineChanges(
+            "beta.txt",
+            parent,
+            modified,
+            diffOf(parent, modified)
+        );
+
+        // crash mid-commit (journal written, hg never ran)...
+        index.store.writeJournal({
+            op: "commit",
+            startedAt: Date.now(),
+            parentRev: (await host.parentHex()),
+            files: ["beta.txt"],
+        });
+        // ...but before the restart, an UNRELATED external commit lands
+        writeFile("unrelated.txt", "unrelated work\n");
+        host.hg(["add", "unrelated.txt"]);
+        const r = host.hg(["commit", "-m", "unexternal", "--", "unrelated.txt"]);
+        assert.strictEqual(r.status, 0, r.stderr.toString());
+
+        const revived = new VirtualStagingIndex(host);
+        await revived.init();
+        assert.strictEqual(
+            revived.size,
+            1,
+            "staged entry must be kept when the landing commit cannot be verified"
+        );
+        assert.ok(
+            await revived.needsAttention(),
+            "unverifiable journal outcome must surface, not silently adopt"
+        );
+
+        let refused = false;
+        try {
+            await revived.commitStaged("should refuse");
+        } catch (err) {
+            refused = /parent has changed/.test((err as Error).message);
+        }
+        assert.ok(refused);
+        assert.strictEqual(
+            readFile("beta.txt"),
+            "AMBIGUOUS\nbeta two\nbeta three FIRST PERSIST\n",
+            "working dir untouched"
+        );
+        await revived.unstageFiles(["beta.txt"]);
+        fs.unlinkSync(path.join(cwd, "unrelated.txt"));
+
+        // the revived instance owns the state now; resync the suite handle
+        index = new VirtualStagingIndex(host);
+        await index.init();
     });
 
     test("deletion staging (missing file) commits the removal", async function () {

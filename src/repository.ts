@@ -763,6 +763,8 @@ export class Repository implements IDisposable, QuickDiffProvider {
         return resources;
     }
 
+    private _stagingAttentionShown = false;
+
     private _stagingIndex: VirtualStagingIndex;
     get stagingIndex(): VirtualStagingIndex {
         return this._stagingIndex;
@@ -1834,9 +1836,21 @@ export class Repository implements IDisposable, QuickDiffProvider {
             return;
         }
 
-        // Keep the index's basis rev current; commit refuses stale bases.
+        // Keep the index's basis rev current; a populated index on a
+        // changed parent is flagged, never silently re-based.
         const parent = await this.repository.getParentHex();
         await index.setParentRev(parent);
+        if (index.needsAttention() && !this._stagingAttentionShown) {
+            this._stagingAttentionShown = true;
+            window
+                .showWarningMessage(
+                    "Staged changes are based on an older revision; " +
+                        "unstage and re-stage before committing."
+                )
+                .then(() => undefined, () => undefined);
+        } else if (!index.needsAttention()) {
+            this._stagingAttentionShown = false;
+        }
 
         const stagedResources: Resource[] = [];
         const workingRows = new Map<string, Resource>();

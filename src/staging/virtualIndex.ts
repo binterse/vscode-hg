@@ -72,6 +72,8 @@ export class VirtualStagingIndex {
     readonly store: StagingStore;
     private _entries = new Map<string, StagedEntry>();
     private _parentRev: string | undefined;
+    /** set when a populated index no longer matches the repo parent */
+    private _staleBasis = false;
 
     private _onDidChange = new EventEmitter<void>();
     readonly onDidChange: Event<void> = this._onDidChange.event;
@@ -117,17 +119,55 @@ export class VirtualStagingIndex {
             this.store.clearJournal();
             return;
         }
-        // The commit landed but our state wasn't updated. The committed
-        // revision exists; staged content that was committed must not be
-        // staged again. Safest: keep files that the journal doesn't list as
-        // committed under attention and clear the committed ones.
-        for (const file of journal.files) {
-            this._entries.delete(file);
+
+        // The parent moved while a commit was in flight. This is NOT
+        // proof that our commit landed — an unrelated external commit
+        // could have happened instead. Verify content before dropping
+        // anything: every journal file's content in the new parent must
+        // match the staged blob (or, for deletions, the file must be gone).
+        let verified = true;
+        for (const relPath of journal.files) {
+            const entry = this._entries.get(relPath);
+            if (!entry) {
+                continue;
+            }
+            if (entry.status === "R") {
+                try {
+                    await this.host.catAtParent(relPath);
+                    verified = false; // still present: deletion not committed
+                } catch {
+                    // gone from the new parent: deletion committed
+                }
+                continue;
+            }
+            if (!entry.blob) {
+                continue;
+            }
+            const blob = this.store.readBlob(entry.blob);
+            let committed: Buffer | undefined;
+            try {
+                committed = await this.host.catAtParent(relPath);
+            } catch {
+                committed = undefined;
+            }
+            if (!blob || !committed || !blob.equals(committed)) {
+                verified = false;
+                break;
+            }
         }
-        this._parentRev = parent;
-        this.persist();
+
         this.store.clearJournal();
-        // A commit we cannot verify content-wise stays flagged for the user.
+        if (verified) {
+            for (const relPath of journal.files) {
+                this._entries.delete(relPath);
+            }
+            this._parentRev = parent;
+            this.persist();
+        } else {
+            // The commit cannot be verified: keep the user's staged
+            // entries, refuse to commit them, and surface the state.
+            this._staleBasis = true;
+        }
     }
 
     get size(): number {
@@ -149,11 +189,7 @@ export class VirtualStagingIndex {
 
     /** true when the persisted state no longer matches the repo parent. */
     async needsAttention(): Promise<boolean> {
-        if (this._entries.size === 0) {
-            return false;
-        }
-        const parent = await this.host.parentHex();
-        return this._parentRev !== parent;
+        return this._entries.size > 0 && this._staleBasis;
     }
 
     private persist(): void {
@@ -170,16 +206,18 @@ export class VirtualStagingIndex {
     async setParentRev(parentHex: string): Promise<void> {
         if (this._entries.size === 0) {
             this._parentRev = parentHex;
+            this._staleBasis = false;
             return;
         }
         if (this._parentRev === parentHex) {
+            this._staleBasis = false;
             return;
         }
-        // The working-directory parent changed under a populated index.
-        // Reconcile conservatively: entries stay but the commit pipeline
-        // refuses until the user unstages or accepts reconciliation.
-        this._parentRev = parentHex;
-        this.persist();
+        // A populated index on a changed parent is NEVER silently
+        // re-based: its blobs were built on the old parent. Keep the old
+        // basis so the commit pipeline refuses; surface as needs-attention
+        // until the user unstages (or the parent returns).
+        this._staleBasis = true;
     }
 
     private async requireHelper(): Promise<void> {
@@ -334,6 +372,39 @@ export class VirtualStagingIndex {
         if (!entry || !entry.blob) {
             return;
         }
+
+        // Mirror stageLineChanges' stale-basis guard: never compose the
+        // new blob from caller-supplied bytes that don't match current
+        // index state.
+        const currentParent = await this.host.parentHex();
+        if (this._parentRev !== currentParent) {
+            throw new Error(
+                `The staged changes for "${relPath}" were based on an older revision. ` +
+                    "Unstage the file and re-stage it."
+            );
+        }
+        const currentBlob = this.store.readBlob(entry.blob);
+        if (!currentBlob || !blobBytes.equals(currentBlob)) {
+            throw new Error(
+                `The staged view for "${relPath}" is out of date. ` +
+                    "Close and reopen the diff, then unstage again."
+            );
+        }
+        if (entry.status !== "A") {
+            let cat: Buffer | undefined;
+            try {
+                cat = await this.host.catAtParent(relPath);
+            } catch {
+                cat = undefined;
+            }
+            if (!cat || !cat.equals(parentBytes)) {
+                throw new Error(
+                    `The staged view for "${relPath}" is out of date. ` +
+                        "Close and reopen the diff, then unstage again."
+                );
+            }
+        }
+
         const newBytes = applyLineChangesToRawBytes(
             parentBytes,
             blobBytes,
