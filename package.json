@@ -285,6 +285,27 @@
                 "icon": "$(add)"
             },
             {
+                "command": "hg.stageSelectedRanges",
+                "title": "%command.stageSelectedRanges%",
+                "category": "Hg",
+                "icon": "$(add)",
+                "enablement": "!operationInProgress"
+            },
+            {
+                "command": "hg.unstageSelectedRanges",
+                "title": "%command.unstageSelectedRanges%",
+                "category": "Hg",
+                "icon": "$(remove)",
+                "enablement": "!operationInProgress"
+            },
+            {
+                "command": "hg.revertSelectedRanges",
+                "title": "%command.revertSelectedRanges%",
+                "category": "Hg",
+                "icon": "$(discard)",
+                "enablement": "!operationInProgress"
+            },
+            {
                 "command": "hg.undoRollback",
                 "title": "%command.undoRollback%",
                 "category": "Hg"
@@ -577,6 +598,18 @@
                 {
                     "command": "hg.rebaseContinue",
                     "when": "config.hg.enabled && !hg.missing && hgOpenRepositoryCount != 0"
+                },
+                {
+                    "command": "hg.stageSelectedRanges",
+                    "when": "config.hg.enabled && !hg.missing && hgOpenRepositoryCount != 0 && resourceScheme == file"
+                },
+                {
+                    "command": "hg.unstageSelectedRanges",
+                    "when": "config.hg.enabled && !hg.missing && hgOpenRepositoryCount != 0 && resourceScheme == hgstage"
+                },
+                {
+                    "command": "hg.revertSelectedRanges",
+                    "when": "config.hg.enabled && !hg.missing && hgOpenRepositoryCount != 0 && resourceScheme == file"
                 }
             ],
             "scm/title": [
@@ -854,8 +887,50 @@
                     "when": "config.hg.enabled && !hg.missing && hgOpenRepositoryCount != 0 && !isInDiffEditor && resourceScheme == file"
                 },
                 {
+                    "command": "hg.stage",
+                    "group": "2_hg@1",
+                    "when": "config.hg.enabled && !hg.missing && hgOpenRepositoryCount != 0 && isInDiffEditor && !isInDiffLeftEditor && resourceScheme == file"
+                },
+                {
+                    "command": "hg.stageSelectedRanges",
+                    "group": "2_hg@2",
+                    "when": "config.hg.enabled && !hg.missing && hgOpenRepositoryCount != 0 && isInDiffEditor && !isInDiffLeftEditor && resourceScheme == file"
+                },
+                {
+                    "command": "hg.unstage",
+                    "group": "2_hg@3",
+                    "when": "config.hg.enabled && !hg.missing && hgOpenRepositoryCount != 0 && isInDiffEditor && !isInDiffLeftEditor && resourceScheme == hgstage"
+                },
+                {
+                    "command": "hg.unstageSelectedRanges",
+                    "group": "2_hg@4",
+                    "when": "config.hg.enabled && !hg.missing && hgOpenRepositoryCount != 0 && isInDiffEditor && !isInDiffLeftEditor && resourceScheme == hgstage"
+                },
+                {
+                    "command": "hg.revertSelectedRanges",
+                    "group": "2_hg@5",
+                    "when": "config.hg.enabled && !hg.missing && hgOpenRepositoryCount != 0 && isInDiffEditor && !isInDiffLeftEditor && resourceScheme == file"
+                },
+                {
                     "command": "hg.fileLog",
                     "when": "config.hg.enabled && !hg.missing && hgOpenRepositoryCount != 0 && !isInDiffEditor"
+                }
+            ],
+            "editor/context": [
+                {
+                    "command": "hg.stageSelectedRanges",
+                    "group": "2_hg@1",
+                    "when": "config.hg.enabled && !hg.missing && hgOpenRepositoryCount != 0 && isInDiffEditor && isInDiffRightEditor && resourceScheme == file"
+                },
+                {
+                    "command": "hg.unstageSelectedRanges",
+                    "group": "2_hg@2",
+                    "when": "config.hg.enabled && !hg.missing && hgOpenRepositoryCount != 0 && isInDiffEditor && isInDiffRightEditor && resourceScheme == hgstage"
+                },
+                {
+                    "command": "hg.revertSelectedRanges",
+                    "group": "2_hg@3",
+                    "when": "config.hg.enabled && !hg.missing && hgOpenRepositoryCount != 0 && isInDiffEditor && isInDiffRightEditor && resourceScheme == file"
                 }
             ],
             "scm/change/title": [
@@ -990,6 +1065,26 @@
                     "separator": "/",
                     "workspaceSuffix": "Mercurial"
                 }
+            }
+        ],
+        "keybindings": [
+            {
+                "command": "hg.stageSelectedRanges",
+                "key": "ctrl+k ctrl+alt+s",
+                "mac": "cmd+k cmd+alt+s",
+                "when": "editorTextFocus && resourceScheme == file"
+            },
+            {
+                "command": "hg.unstageSelectedRanges",
+                "key": "ctrl+k ctrl+n",
+                "mac": "cmd+k cmd+n",
+                "when": "editorTextFocus && resourceScheme == hgstage"
+            },
+            {
+                "command": "hg.revertSelectedRanges",
+                "key": "ctrl+k ctrl+r",
+                "mac": "cmd+k cmd+r",
+                "when": "editorTextFocus && resourceScheme == file"
             }
         ]
     },

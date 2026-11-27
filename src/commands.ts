@@ -67,7 +67,13 @@ import { partition } from "./util";
 import * as nls from "vscode-nls";
 import typedConfig from "./config";
 import { toHgUri } from "./uri";
-import { LineChange, applyLineChanges } from "./diff";
+import { LineChange, applyLineChanges, toLineRanges, intersectDiffWithRange, compareLineChanges, computeLineChanges } from "./diff";
+import {
+    STAGED_SCHEME,
+    toStagedUri,
+    fromStagedUri,
+} from "./staging/stagingContentProvider";
+import { rawLineCount } from "./staging/rawLines";
 
 const localize = nls.loadMessageBundle();
 
@@ -146,9 +152,40 @@ export class CommandCenter {
         preserveFocus?: boolean,
         preserveSelection?: boolean
     ): Promise<void> {
-        const left = this.getLeftResource(resource);
-        const right = this.getRightResource(resource);
+        let left = this.getLeftResource(resource);
+        let right = this.getRightResource(resource);
         const title = this.getTitle(resource);
+
+        // Staging-aware routing:
+        //   staged resource  -> parent revision vs staged blob
+        //   indexed working  -> staged blob vs working file
+        const repository = this.model.getRepository(resource.resourceUri);
+        if (repository) {
+            const relPath = repository.mapResourceToRepoRelativePath(resource);
+            const entry = repository.stagingIndex.entry(relPath);
+            if (resource.resourceGroup.id === "staging") {
+                if (entry && entry.blob) {
+                    left = toHgUri(resource.original, ".");
+                    right = toStagedUri(
+                        repository.stagingIndex.store.blobPath(entry.blob),
+                        { rel: relPath, root: repository.root }
+                    );
+                } else if (entry) {
+                    // staged deletion: show the parent content alone
+                    left = toHgUri(resource.original, ".");
+                    right = undefined;
+                }
+            } else if (
+                entry &&
+                entry.blob &&
+                resource.resourceGroup.id === "working"
+            ) {
+                left = toStagedUri(
+                    repository.stagingIndex.store.blobPath(entry.blob),
+                    { rel: relPath, root: repository.root }
+                );
+            }
+        }
 
         if (!right) {
             // TODO
@@ -627,6 +664,290 @@ export class CommandCenter {
 
         textEditor.selections = selectionsBeforeRevert;
         textEditor.revealRange(visibleRangesBeforeRevert[0]);
+    }
+
+    /**
+     * Stage the selected lines/ranges of the diff editor's right side.
+     */
+    @command("hg.stageSelectedRanges")
+    async stageSelectedRanges(): Promise<void> {
+        const textEditor = window.activeTextEditor;
+        if (!textEditor) {
+            return;
+        }
+        const modifiedUri = textEditor.document.uri;
+        if (modifiedUri.scheme !== "file") {
+            return;
+        }
+
+        await this.runByRepository([modifiedUri], async (repository, uris) =>
+            this._stageSelectedRanges(repository, uris[0], textEditor)
+        );
+    }
+
+    private async _stageSelectedRanges(
+        repository: Repository,
+        uri: Uri,
+        textEditor: TextEditor
+    ): Promise<void> {
+        const relPath = repository.mapFileUriToRepoRelativePath(uri);
+        const index = repository.stagingIndex;
+        const entry = index.entry(relPath);
+
+        let basisBytes: Buffer | undefined;
+        let basisUri: Uri;
+        if (entry && entry.blob) {
+            const blob = index.store.readBlob(entry.blob);
+            if (blob) {
+                basisBytes = blob;
+                basisUri = toStagedUri(index.store.blobPath(entry.blob), {
+                    rel: relPath,
+                    root: repository.root,
+                });
+            } else {
+                await window.showErrorMessage(
+                    `Staged content for "${relPath}" is missing. Unstage the file and re-stage it.`
+                );
+                return;
+            }
+        } else {
+            try {
+                basisBytes = await repository.catAtParent(relPath);
+                basisUri = toHgUri(uri, ".");
+            } catch {
+                await window.showErrorMessage(
+                    `"${relPath}" is not tracked yet. Stage the whole file first.`
+                );
+                return;
+            }
+        }
+
+        const modifiedBytes = await index.readDisk(relPath);
+        if (!modifiedBytes) {
+            await window.showErrorMessage(
+                `"${relPath}" is missing from the working directory.`
+            );
+            return;
+        }
+
+        const basisDocument = await workspace.openTextDocument(basisUri);
+        if (
+            basisDocument.lineCount !== rawLineCount(basisBytes) ||
+            textEditor.document.lineCount !== rawLineCount(modifiedBytes)
+        ) {
+            await window.showErrorMessage(
+                `Cannot stage partial changes in "${relPath}": its line structure ` +
+                    "isn't representable (binary file or unusual line endings)."
+            );
+            return;
+        }
+
+        const diffs = computeLineChanges(basisDocument, textEditor.document);
+        const selected = toLineRanges(
+            textEditor.selections,
+            textEditor.document
+        );
+        const seen = new Set<string>();
+        const lineChanges: LineChange[] = [];
+        for (const diff of diffs) {
+            for (const range of selected) {
+                const intersected = intersectDiffWithRange(
+                    textEditor.document,
+                    diff,
+                    range
+                );
+                if (intersected) {
+                    const key = JSON.stringify(intersected);
+                    if (!seen.has(key)) {
+                        seen.add(key);
+                        lineChanges.push(intersected);
+                    }
+                }
+            }
+        }
+
+        if (lineChanges.length === 0) {
+            return;
+        }
+        lineChanges.sort(compareLineChanges);
+
+        try {
+            await index.stageLineChanges(
+                relPath,
+                basisBytes,
+                modifiedBytes,
+                lineChanges
+            );
+            await repository.status();
+        } catch (err) {
+            await window.showErrorMessage(
+                `Staging failed: ${(err as Error).message}`
+            );
+        }
+    }
+
+    /**
+     * Unstage the selected lines/ranges of the staged-blob side of the
+     * staged-changes diff.
+     */
+    @command("hg.unstageSelectedRanges")
+    async unstageSelectedRanges(): Promise<void> {
+        const textEditor = window.activeTextEditor;
+        if (!textEditor) {
+            return;
+        }
+        const stagedDocument = textEditor.document;
+        if (stagedDocument.uri.scheme !== STAGED_SCHEME) {
+            return;
+        }
+        const params = fromStagedUri(stagedDocument.uri);
+        if (!params) {
+            return;
+        }
+        const repository = this.model.getRepository(Uri.file(params.root));
+        if (!repository) {
+            return;
+        }
+        const relPath = params.rel;
+        const index = repository.stagingIndex;
+        const entry = index.entry(relPath);
+        if (!entry || !entry.blob) {
+            return;
+        }
+        const blobBytes = index.store.readBlob(entry.blob);
+        if (!blobBytes) {
+            return;
+        }
+        let parentBytes: Buffer;
+        try {
+            parentBytes = await repository.catAtParent(relPath);
+        } catch {
+            parentBytes = Buffer.alloc(0);
+        }
+
+        const parentUri = toHgUri(
+            Uri.joinPath(Uri.file(repository.root), relPath),
+            "."
+        );
+        const parentDocument = await workspace.openTextDocument(parentUri);
+        if (
+            parentDocument.lineCount !== rawLineCount(parentBytes) ||
+            stagedDocument.lineCount !== rawLineCount(blobBytes)
+        ) {
+            await window.showErrorMessage(
+                `Cannot unstage partial changes in "${relPath}": its line structure isn't representable.`
+            );
+            return;
+        }
+
+        const diffs = computeLineChanges(parentDocument, stagedDocument);
+        const selected = toLineRanges(textEditor.selections, stagedDocument);
+        const selectedKeys = new Set<string>();
+        for (const diff of diffs) {
+            for (const range of selected) {
+                const intersected = intersectDiffWithRange(
+                    stagedDocument,
+                    diff,
+                    range
+                );
+                if (intersected) {
+                    selectedKeys.add(JSON.stringify(intersected));
+                }
+            }
+        }
+        const keep = diffs.filter(
+            (diff) => !selectedKeys.has(JSON.stringify(diff))
+        );
+
+        try {
+            await index.unstageLineChanges(
+                relPath,
+                parentBytes,
+                blobBytes,
+                keep
+            );
+            await repository.status();
+        } catch (err) {
+            await window.showErrorMessage(
+                `Unstaging failed: ${(err as Error).message}`
+            );
+        }
+    }
+
+    /**
+     * Revert the selected lines/ranges in the working file (diff editor
+     * right side).
+     */
+    @command("hg.revertSelectedRanges")
+    async revertSelectedRanges(): Promise<void> {
+        const textEditor = window.activeTextEditor;
+        if (!textEditor) {
+            return;
+        }
+        const modifiedDocument = textEditor.document;
+        const modifiedUri = modifiedDocument.uri;
+        if (modifiedUri.scheme !== "file") {
+            return;
+        }
+
+        await this.runByRepository([modifiedUri], async (repository, uris) => {
+            const uri = uris[0];
+            const relPath = repository.mapFileUriToRepoRelativePath(uri);
+            const index = repository.stagingIndex;
+            const entry = index.entry(relPath);
+
+            let basisUri: Uri;
+            if (entry && entry.blob) {
+                basisUri = toStagedUri(index.store.blobPath(entry.blob), {
+                    rel: relPath,
+                    root: repository.root,
+                });
+            } else {
+                basisUri = toHgUri(uri, ".");
+            }
+            const basisDocument = await workspace.openTextDocument(basisUri);
+
+            const diffs = computeLineChanges(basisDocument, modifiedDocument);
+            const selected = toLineRanges(
+                textEditor.selections,
+                modifiedDocument
+            );
+            const selectedKeys = new Set<string>();
+            for (const diff of diffs) {
+                for (const range of selected) {
+                    const intersected = intersectDiffWithRange(
+                        modifiedDocument,
+                        diff,
+                        range
+                    );
+                    if (intersected) {
+                        selectedKeys.add(JSON.stringify(intersected));
+                    }
+                }
+            }
+            const keep = diffs.filter(
+                (diff) => !selectedKeys.has(JSON.stringify(diff))
+            );
+
+            const result = applyLineChanges(
+                basisDocument,
+                modifiedDocument,
+                keep
+            );
+            const edit = new WorkspaceEdit();
+            edit.replace(
+                modifiedUri,
+                new Range(
+                    new Position(0, 0),
+                    modifiedDocument.lineAt(
+                        modifiedDocument.lineCount - 1
+                    ).range.end
+                ),
+                result
+            );
+            await workspace.applyEdit(edit);
+            await modifiedDocument.save();
+        });
     }
 
     @command("hg.markResolved")

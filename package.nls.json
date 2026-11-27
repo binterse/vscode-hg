@@ -80,5 +80,8 @@
     "config.pushPullScope.current": "Only the current branch / bookmark",
     "config.pushPullScope.default": "Only the default branch / bookmarks on the default branch",
     "config.useBookmarks": "Use bookmarks instead of branches",
-    "config.lineAnnotationEnabled": "Show hg annotation at the end of the line"
+    "config.lineAnnotationEnabled": "Show hg annotation at the end of the line",
+    "command.stageSelectedRanges": "Stage Selected Ranges",
+    "command.unstageSelectedRanges": "Unstage Selected Ranges",
+    "command.revertSelectedRanges": "Revert Selected Ranges"
 }
