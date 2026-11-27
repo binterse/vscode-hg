@@ -43,3 +43,4 @@ Mercurial has no index. Investigated options, all measured against the brief's r
 
 - Staging the deletion of a file that *still exists on disk* (git's `rm --cached`) has no safe dirstate representation → unsupported, with a clear message.
 - If the repo's parent revision changes while an index is populated, the index is reconciled against the new parent when safe, otherwise flagged "needs attention" — never silently re-based.
+- **Windows filenames beyond the system ANSI code page** (e.g. CJK characters on a Western locale, emoji): unsupported by Mercurial *itself* (its Windows file access uses ANSI Win32 APIs) — verified experimentally on hg 7.2.4; `hg add` fails or silently skips such files regardless of this extension. cp1252-encodable names (ä ö ü ñ …) work fully. On Linux/macOS hg stores UTF-8 natively and all names are supported.

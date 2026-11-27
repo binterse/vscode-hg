@@ -891,10 +891,22 @@ export class Repository {
             addRemove?: boolean;
             amend?: boolean;
             fileList: string[];
+            staging?: { helperPath: string; manifestPath: string };
         } = Object.create(null)
     ): Promise<void> {
         const disposables: IDisposable[] = [];
         const args = ["commit"];
+
+        if (opts.staging) {
+            // Load the helper for this invocation only, and hand it the
+            // staging manifest: the commit reads staged content from blobs.
+            args.push(
+                "--config",
+                `extensions.vscode_hg=${opts.staging.helperPath}`,
+                "--vscode-staging-manifest",
+                opts.staging.manifestPath
+            );
+        }
 
         if (opts.addRemove) {
             args.push("--addremove");
@@ -979,6 +991,35 @@ export class Repository {
         for (const task of tasks) {
             await task();
         }
+    }
+
+    /**
+     * `hg rm --after`: record the removal of files that are already
+     * missing from the working directory. Metadata only: no file is
+     * touched on disk.
+     */
+    async removeAfter(paths: string[]): Promise<void> {
+        const pathsByGroup = groupBy(paths, (p) => path.dirname(p));
+        const groups = Object.keys(pathsByGroup).map((k) => pathsByGroup[k]);
+        const tasks = groups.map((paths) => () =>
+            this.run(["remove", "--after"].concat(paths))
+        );
+
+        for (const task of tasks) {
+            await task();
+        }
+    }
+
+    /** 40-hex node id of the working-directory parent revision. */
+    async getParentHex(): Promise<string> {
+        const result = await this.run([
+            "log",
+            "-r",
+            ".",
+            "-T",
+            "{node}",
+        ]);
+        return result.stdout.trim();
     }
 
     async purge(opts: PurgeOptions): Promise<void> {

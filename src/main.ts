@@ -20,6 +20,7 @@ import { CurrentLineAnnotationProvider } from "./annotations";
 import { CommandCenter } from "./commands";
 import { warnAboutMissingHg } from "./interaction";
 import { HgFileSystemProvider } from "./fileSystemProvider";
+import { StagingContentProvider } from "./staging/stagingContentProvider";
 import * as nls from "vscode-nls";
 import typedConfig from "./config";
 
@@ -70,6 +71,7 @@ async function init(
     disposables.push(
         new CommandCenter(hg, model, outputChannel),
         new HgFileSystemProvider(model),
+        new StagingContentProvider(),
         new CurrentLineAnnotationProvider(hg, model)
     );
 

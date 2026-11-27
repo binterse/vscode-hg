@@ -40,6 +40,12 @@ import {
     ILineAnnotation,
 } from "./hg";
 import {
+    VirtualStagingIndex,
+    IStagingHost,
+    helperExtensionPath,
+} from "./staging/virtualIndex";
+import { StagedEntry } from "./staging/stagingStore";
+import {
     anyEvent,
     filterEvent,
     eventToPromise,
@@ -625,6 +631,16 @@ export class Repository implements IDisposable, QuickDiffProvider {
         this._groups = groups;
         this.disposables.push(...disposables);
 
+        this._stagingIndex = new VirtualStagingIndex(this);
+        this._stagingIndex
+            .init()
+            .then(() => this.status())
+            .catch(() => undefined);
+        this.disposables.push(this._stagingIndex);
+        this.disposables.push(
+            this._stagingIndex.onDidChange(() => this.status())
+        );
+
         const statusBar = new StatusBarCommands(this);
         this.disposables.push(statusBar);
         statusBar.onDidChange(
@@ -747,6 +763,66 @@ export class Repository implements IDisposable, QuickDiffProvider {
         return resources;
     }
 
+    private _stagingIndex: VirtualStagingIndex;
+    get stagingIndex(): VirtualStagingIndex {
+        return this._stagingIndex;
+    }
+
+    // ------------------------------------------------------------------
+    // IStagingHost: the staging index's narrow window into this repository
+    // ------------------------------------------------------------------
+
+    async catAtParent(relPath: string): Promise<Buffer> {
+        return this.repository.catAsStream(relPath, ".");
+    }
+
+    async parentHex(): Promise<string> {
+        return this.repository.getParentHex();
+    }
+
+    async hgAdd(relPaths: string[]): Promise<void> {
+        await this.run(Operation.Add, () => this.repository.add(relPaths));
+    }
+
+    async hgRemoveAfter(relPaths: string[]): Promise<void> {
+        await this.run(Operation.Stage, () =>
+            this.repository.removeAfter(relPaths)
+        );
+    }
+
+    async hgForget(relPaths: string[]): Promise<void> {
+        await this.run(Operation.Forget, () =>
+            this.repository.forget(relPaths)
+        );
+    }
+
+    async hgCommitWithStaging(
+        message: string,
+        helperPath: string,
+        manifestPath: string,
+        fileList: string[]
+    ): Promise<void> {
+        await this.run(Operation.Commit, () =>
+            this.repository.commit(message, {
+                fileList,
+                staging: { helperPath, manifestPath },
+            })
+        );
+    }
+
+    async probeHelper(helperPath: string): Promise<boolean> {
+        try {
+            await this.repository.run([
+                "--config",
+                `extensions.vscode_hg=${helperPath}`,
+                "--version",
+            ]);
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
     @throttle
     async stage(...resourceUris: Uri[]): Promise<void> {
         await this.run(Operation.Stage, async () => {
@@ -756,24 +832,39 @@ export class Repository implements IDisposable, QuickDiffProvider {
                 resources = this._groups.working.resources;
             }
 
-            const [missingAndAddedResources, _otherResources] = partition(
-                resources,
-                (r) => r.status === Status.MISSING || r.status === Status.ADDED
-            );
-
-            if (missingAndAddedResources.length) {
-                const relativePaths: string[] = missingAndAddedResources.map(
-                    (r) => this.mapResourceToRepoRelativePath(r)
-                );
-                await this.run(Operation.AddRemove, () =>
-                    this.repository.addRemove(relativePaths)
+            if (!this._stagingIndex.helperOk) {
+                throw new Error(
+                    "Staging is unavailable: this Mercurial cannot load the bundled helper extension (Mercurial >= 5.2 with Python 3 is required)."
                 );
             }
 
-            this._groups.staging = this._groups.staging.intersect(resources);
-            this._groups.working = this._groups.working.except(resources);
-            this._onDidChangeResources.fire();
+            for (const r of resources) {
+                const relPath = this.mapResourceToRepoRelativePath(r);
+                if (
+                    r.status === Status.UNTRACKED ||
+                    r.status === Status.ADDED ||
+                    r.status === Status.RENAMED
+                ) {
+                    const bytes = await this._stagingIndex.readDisk(relPath);
+                    if (bytes === undefined) {
+                        // added/renamed in dirstate but missing on disk: a deletion
+                        await this._stagingIndex.stageDeletion(relPath);
+                    } else {
+                        await this._stagingIndex.stageUntracked(relPath, bytes);
+                    }
+                } else if (
+                    r.status === Status.MISSING ||
+                    r.status === Status.DELETED
+                ) {
+                    await this._stagingIndex.stageDeletion(relPath);
+                } else {
+                    await this._stagingIndex.stageFiles([relPath]);
+                }
+            }
         });
+
+        await this.status();
+        this._onDidChangeResources.fire();
     }
 
     // resource --> repo-relative path
@@ -785,7 +876,7 @@ export class Repository implements IDisposable, QuickDiffProvider {
     }
 
     // file uri --> repo-relative path
-    private mapFileUriToRepoRelativePath(fileUri: Uri): string {
+    mapFileUriToRepoRelativePath(fileUri: Uri): string {
         const relativePath = path
             .relative(this.repository.root, fileUri.fsPath)
             .replace(/\\/g, "/");
@@ -847,8 +938,12 @@ export class Repository implements IDisposable, QuickDiffProvider {
         if (resources.length === 0) {
             resources = this._groups.staging.resources;
         }
-        this._groups.staging = this._groups.staging.except(resources);
-        this._groups.working = this._groups.working.intersect(resources);
+        const relPaths = resources.map((r) =>
+            this.mapResourceToRepoRelativePath(r)
+        );
+        await this._stagingIndex.unstageFiles(relPaths);
+
+        await this.status();
         this._onDidChangeResources.fire();
     }
 
@@ -857,6 +952,22 @@ export class Repository implements IDisposable, QuickDiffProvider {
         message: string,
         opts: CommitOptions = Object.create(null)
     ): Promise<void> {
+        if (opts.scope === CommitScope.STAGED_CHANGES) {
+            if (this._stagingIndex.size > 0) {
+                // Partial-commit pipeline: content-exact, working dir untouched.
+                const handled = await this._stagingIndex.commitStaged(
+                    message
+                );
+                if (handled) {
+                    await this.status();
+                    return;
+                }
+            }
+            if (this.stagingGroup.resources.length === 0) {
+                throw new Error("There are no staged changes to commit.");
+            }
+        }
+
         await this.run(Operation.Commit, async () => {
             let fileList: string[] = [];
             if (
@@ -1708,8 +1819,119 @@ export class Repository implements IDisposable, QuickDiffProvider {
         };
 
         this._groups = groupStatuses(groupInput);
+        await this.applyStagingOverlay();
         this._sourceControl.count = this.count;
         this._onDidChangeStatus.fire();
+    }
+
+    /**
+     * Git-like group semantics on top of hg status:
+     * staged = parent -> staged blob, changes = staged blob -> disk.
+     */
+    private async applyStagingOverlay(): Promise<void> {
+        const index = this._stagingIndex;
+        if (index.size === 0) {
+            return;
+        }
+
+        // Keep the index's basis rev current; commit refuses stale bases.
+        const parent = await this.repository.getParentHex();
+        await index.setParentRev(parent);
+
+        const stagedResources: Resource[] = [];
+        const workingRows = new Map<string, Resource>();
+
+        for (const [relPath, entry] of index.entries()) {
+            const uri = Uri.file(path.join(this.repository.root, relPath));
+            const renameUri = entry.copySource
+                ? Uri.file(path.join(this.repository.root, entry.copySource))
+                : undefined;
+
+            const stagedStatus =
+                entry.status === "R"
+                    ? renameUri
+                        ? Status.RENAMED
+                        : Status.DELETED
+                    : entry.status === "A"
+                    ? Status.ADDED
+                    : Status.MODIFIED;
+            stagedResources.push(
+                new Resource(
+                    this._groups.staging,
+                    uri,
+                    stagedStatus,
+                    MergeStatus.NONE,
+                    renameUri
+                )
+            );
+
+            // working side: staged blob vs disk
+            const blob = entry.blob
+                ? index.store.readBlob(entry.blob)
+                : undefined;
+            const disk = await index.readDisk(relPath);
+            if (entry.status === "R") {
+                if (disk !== undefined) {
+                    workingRows.set(
+                        relPath,
+                        new Resource(
+                            this._groups.working,
+                            uri,
+                            Status.UNTRACKED,
+                            MergeStatus.NONE
+                        )
+                    );
+                }
+            } else if (disk === undefined) {
+                workingRows.set(
+                    relPath,
+                    new Resource(
+                        this._groups.working,
+                        uri,
+                        Status.DELETED,
+                        MergeStatus.NONE
+                    )
+                );
+            } else if (!blob || !blob.equals(disk)) {
+                workingRows.set(
+                    relPath,
+                    new Resource(
+                        this._groups.working,
+                        uri,
+                        Status.MODIFIED,
+                        MergeStatus.NONE
+                    )
+                );
+            }
+        }
+
+        // Drop the indexed files from the hg-derived groups and swap in
+        // our staged/working rows, preserving every other resource.
+        const workingResources = this._groups.working.resources.filter(
+            (r) => !index.entries().has(this.mapResourceToRepoRelativePath(r))
+        );
+        workingRows.forEach((resource) => workingResources.push(resource));
+
+        this._groups = {
+            ...this._groups,
+            staging: new StagingGroup(
+                this._groups.staging.resourceGroup,
+                stagedResources
+            ),
+            working: new WorkingDirectoryGroup(
+                this._groups.working.resourceGroup,
+                workingResources
+            ),
+            untracked: new UntrackedGroup(
+                this._groups.untracked.resourceGroup,
+                this._groups.untracked.resources.filter(
+                    (r) =>
+                        !index
+                            .entries()
+                            .has(this.mapResourceToRepoRelativePath(r))
+                )
+            ),
+        };
     }
 
     get count(): number {
